@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Yardage">
+<title>Yardage</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px -apple-system,system-ui,sans-serif;background:#0f1f17;color:#f3f1e7;padding:env(safe-area-inset-top) 12px calc(24px + env(safe-area-inset-bottom))}
+button,select{font:inherit;color:#f3f1e7;background:#1f3a2c;border:1px solid #3b5c49;border-radius:10px;padding:11px 14px}
+select{width:100%}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center;flex-wrap:wrap}
+.row>b{flex:1;text-align:center;font-size:20px}
+.yds{display:grid;grid-template-columns:1fr 1.6fr 1fr;text-align:center;align-items:end;margin:6px 0}
+.yds div{font-size:38px;font-weight:700}.yds div.mid{font-size:80px;line-height:1}
+.yds small{display:block;font-size:13px;font-weight:400;opacity:.7}
+#map{height:42vh;border-radius:12px}
+#status{font-size:14px;opacity:.8;min-height:20px}
+table{width:100%;border-collapse:collapse;text-align:center;font-size:14px}td,th{padding:4px;border-bottom:1px solid #2c4738}
+</style>
+</head>
+<body>
+<h2>Yardage</h2>
+<div class="row">
+ <button data-area="me">Near me</button><button data-area="30.4383,-84.2807">Tallahassee</button>
+ <button data-area="26.2712,-80.2706">Coral Springs</button><button data-area="33.7490,-84.3880">Atlanta</button>
+</div>
+<select id="courses"><option value="">Pick an area first</option></select>
+<div id="status"></div>
+<div class="row"><button id="prev">‹</button><b id="title">Hole 1</b><button id="next">›</button></div>
+<div class="yds"><div><small>Front</small><span id="f">–</span></div><div class="mid"><small>Middle (yds)</small><span id="m">–</span></div><div><small>Back</small><span id="b">–</span></div></div>
+<div id="map"></div>
+<div class="row"><button id="mark">Mark this green</button><span id="tap">Tap the map to measure</span></div>
+<div class="row"><button id="minus">−</button><b id="score">Score: –</b><button id="plus">+</button><button id="par">Par 4</button></div>
+<table id="card"></table>
+<div class="row"><button id="reset">New round</button></div>
+<script>
+const $=id=>document.getElementById(id);
+const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+const APIS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+let courses=[],course=store.get('course',null),hole=0,me=null,marking=false,target=null,wake=null;
+let scores=store.get('scores',{});
+
+const map=L.map('map').setView([30.4383,-84.2807],12);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Imagery © Esri · Course data © OpenStreetMap contributors'}).addTo(map);
+const layer=L.layerGroup().addTo(map),dot=L.circleMarker([0,0],{radius:8,color:'#fff',fillColor:'#2b8cff',fillOpacity:1});
+
+const yards=(a,b)=>L.latLng(a).distanceTo(L.latLng(b))*1.09361;
+const center=pts=>[pts.reduce((s,p)=>s+p[0],0)/pts.length,pts.reduce((s,p)=>s+p[1],0)/pts.length];
+const say=t=>$('status').textContent=t;
+
+async function overpass(q){
+ for(const url of APIS){try{const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:'[out:json][timeout:25];'+q})});if(r.ok)return (await r.json()).elements}catch{}}
+ throw new Error('map server busy');
+}
+
+// Build holes from OSM: each hole line ends at its green.
+function buildHoles(els){
+ const pts=e=>e.geometry.map(g=>[g.lat,g.lon]);
+ const ring=p=>p.length>1&&String(p[0])===String(p[p.length-1])?p.slice(0,-1):p;
+ const greens=els.filter(e=>e.tags.golf==='green'&&e.geometry).map(e=>ring(pts(e)));
+ const holes=els.filter(e=>e.tags.golf==='hole'&&e.geometry).map(e=>{
+  const end=pts(e).at(-1);
+  const g=greens.map(p=>({p,d:yards(end,center(p))})).sort((a,b)=>a.d-b.d)[0];
+  return {ref:parseInt(e.tags.ref)||0,par:parseInt(e.tags.par)||4,green:g&&g.d<60?g.p:[end],tee:pts(e)[0]};
+ }).sort((a,b)=>a.ref-b.ref);
+ return holes;
+}
+const blank=()=>Array.from({length:18},(_,i)=>({ref:i+1,par:4,green:null,tee:null}));
+
+async function loadArea(ll){
+ say('Finding courses…');
+ try{
+  const els=await overpass(`nwr["leisure"="golf_course"](around:30000,${ll[0]},${ll[1]});out tags bb;`);
+  courses=els.filter(e=>e.tags.name).map(e=>{const b=e.bounds||{minlat:e.lat-.008,maxlat:e.lat+.008,minlon:e.lon-.01,maxlon:e.lon+.01};
+   return {id:e.type+e.id,name:e.tags.name,box:[b.minlat,b.minlon,b.maxlat,b.maxlon]}}).sort((a,b)=>yards(ll,a.box.slice(0,2))-yards(ll,b.box.slice(0,2)));
+  $('courses').replaceChildren(new Option(`Choose a course (${courses.length} found)`,''),...courses.map((c,i)=>new Option(c.name,i)));
+  say(courses.length?'':'No courses found.');
+ }catch(e){say('Could not load courses. Try again in a minute.')}
+}
+
+async function loadCourse(c){
+ say('Loading '+c.name+'…');
+ let holes=store.get('c_'+c.id,null);
+ if(!holes){
+  try{
+   holes=buildHoles(await overpass(`way["golf"~"^(hole|green)$"](${c.box});out tags geom;`));
+   if(!holes.length)holes=blank();
+   store.set('c_'+c.id,holes);
+  }catch(e){return say('Could not load that course. Try again.')}
+ }
+ if(course?.id!==c.id)scores={};
+ course={...c,holes};store.set('course',course);store.set('scores',scores);
+ hole=0;say(holes.some(h=>h.green)?c.name:c.name+': no greens mapped. Mark each one as you go.');
+ show(true);
+}
+
+function show(fit){
+ const h=course?.holes[hole];layer.clearLayers();target=null;$('tap').textContent='Tap the map to measure';
+ $('title').textContent=h?`Hole ${h.ref||hole+1}`:'Hole 1';
+ if(h?.green){
+  const c=center(h.green);
+  if(h.green.length>2)L.polygon(h.green,{color:'#ffe066'}).addTo(layer);
+  L.circleMarker(c,{radius:5,color:'#ffe066'}).addTo(layer);
+  if(fit)h.tee?map.fitBounds([h.tee,c],{padding:[30,30]}):map.setView(c,18);
+ }else if(fit&&course)map.fitBounds([course.box.slice(0,2),course.box.slice(2)]);
+ $('par').textContent='Par '+(h?.par??4);
+ $('score').textContent='Score: '+(scores[hole]??'–');
+ update();card();
+}
+
+function update(){
+ const g=course?.holes[hole]?.green;
+ let f='–',m='–',b='–';
+ if(me&&g){
+  const mid=yards(me,center(g));m=Math.round(mid);
+  if(g.length>2){const d=g.map(p=>yards(me,p));f=Math.round(Math.min(...d));b=Math.round(Math.max(...d))}
+ }
+ $('f').textContent=f;$('m').textContent=m;$('b').textContent=b;
+}
+
+function card(){
+ if(!course)return $('card').replaceChildren();
+ let total=0,par=0;
+ const rows=course.holes.map((h,i)=>{const s=scores[i];if(s){total+=s;par+=h.par}return `<tr><td>${h.ref||i+1}</td><td>${h.par}</td><td>${s??''}</td></tr>`});
+ const diff=total-par;
+ $('card').innerHTML='<tr><th>Hole</th><th>Par</th><th>Score</th></tr>'+rows.join('')+`<tr><th>Total</th><th>${total?(diff>0?'+'+diff:diff||'E'):''}</th><th>${total||''}</th></tr>`;
+}
+
+function locate(){
+ if(!navigator.geolocation)return say('No GPS on this device.');
+ navigator.geolocation.watchPosition(p=>{me=[p.coords.latitude,p.coords.longitude];dot.setLatLng(me).addTo(map);update()},
+  ()=>say('Turn on location access to get yardages.'),{enableHighAccuracy:true,maximumAge:2000});
+}
+async function keepAwake(){try{if(!wake||wake.released)wake=await navigator.wakeLock.request('screen')}catch{}}
+document.addEventListener('click',keepAwake);
+
+document.querySelectorAll('[data-area]').forEach(btn=>btn.onclick=()=>{
+ const a=btn.dataset.area;
+ if(a!=='me')return loadArea(a.split(',').map(Number));
+ me?loadArea(me):say('Waiting for GPS. Tap again in a few seconds.');
+});
+$('courses').onchange=e=>{if(e.target.value!=='')loadCourse(courses[e.target.value])};
+const step=n=>{if(!course)return;hole=(hole+n+course.holes.length)%course.holes.length;marking=false;$('mark').textContent='Mark this green';show(true)};
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+$('mark').onclick=()=>{if(!course)return say('Pick a course first.');marking=!marking;$('mark').textContent=marking?'Now tap the green':'Mark this green'};
+map.on('click',e=>{
+ const p=[e.latlng.lat,e.latlng.lng];
+ if(marking&&course){course.holes[hole].green=[p];marking=false;$('mark').textContent='Mark this green';store.set('c_'+course.id,course.holes);store.set('course',course);return show(false)}
+ if(!me)return;
+ if(target)layer.removeLayer(target);
+ target=L.circleMarker(p,{radius:6,color:'#ff6b6b'}).addTo(layer);
+ const g=course?.holes[hole]?.green;
+ $('tap').textContent=`${Math.round(yards(me,p))} yds to spot`+(g?`, ${Math.round(yards(p,center(g)))} left`:'');
+});
+const bump=n=>{if(!course)return;const h=course.holes[hole];scores[hole]=Math.max(1,scores[hole]?scores[hole]+n:h.par);store.set('scores',scores);show(false)};
+$('plus').onclick=()=>bump(1);$('minus').onclick=()=>bump(-1);
+$('par').onclick=()=>{if(!course)return;const h=course.holes[hole];h.par=h.par>=5?3:h.par+1;store.set('c_'+course.id,course.holes);store.set('course',course);show(false)};
+$('reset').onclick=()=>{if(confirm('Clear all scores?')){scores={};store.set('scores',scores);hole=0;show(true)}};
+locate();show(true);
+</script>
+</body>
+</html>
